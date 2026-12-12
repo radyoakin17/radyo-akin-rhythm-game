@@ -8,6 +8,8 @@ const LANES = [
   { key: 'k', label: 'K', tone: 'Vuruş' },
 ]
 
+const NOTE_TRAVEL_TIME = 2.4
+
 const MODES = {
   slow: { name: 'Yavaş Darbuka', bpm: 82, accent: '#F59E0B' },
   medium: { name: 'Orta Ritim', bpm: 108, accent: '#FBBF24' },
@@ -22,7 +24,12 @@ function makeBuiltInNotes(mode) {
     const lane = i % 4
     if (mode === 'slow' && i % 8 === 6) continue
     if (mode === 'medium' && i % 7 === 5) continue
-    notes.push({ id: `${mode}-${i}`, lane, time: 2 + i * beat * 0.5, hit: false })
+    notes.push({
+      id: `${mode}-${i}`,
+      lane,
+      time: NOTE_TRAVEL_TIME + i * beat * 0.5,
+      hit: false,
+    })
   }
   return notes
 }
@@ -39,8 +46,8 @@ function App() {
   const [judgement, setJudgement] = useState('DARBUKA SESİNİ HİSSET')
   const [muted, setMuted] = useState(false)
   const [trackName, setTrackName] = useState('')
-  const [loadedFile, setLoadedFile] = useState(null)
   const [analysisStatus, setAnalysisStatus] = useState('')
+  const [gameTime, setGameTime] = useState(0)
 
   const laneRef = useRef(null)
   const audioRef = useRef(null)
@@ -53,7 +60,13 @@ function App() {
   const particlesRef = useRef([])
   const ringRef = useRef(null)
   const animationRef = useRef(null)
+  const beatIntervalRef = useRef(null)
   const fileInputRef = useRef(null)
+  const analyzingRef = useRef(false)
+  const lastDetectedBeatRef = useRef(-1)
+  const previousBassRef = useRef(0)
+  const bassAverageRef = useRef(0)
+  const generatedLaneRef = useRef(0)
 
   useEffect(() => { notesRef.current = notes }, [notes])
 
@@ -61,12 +74,20 @@ function App() {
     if (!audioContextRef.current) {
       const ctx = new (window.AudioContext || window.webkitAudioContext)()
       const analyser = ctx.createAnalyser()
-      analyser.fftSize = 128
-      analyser.smoothingTimeConstant = 0.82
+      analyser.fftSize = 2048
+      analyser.smoothingTimeConstant = 0.35
       audioContextRef.current = ctx
       analyserRef.current = analyser
     }
     if (audioContextRef.current.state === 'suspended') audioContextRef.current.resume()
+  }, [])
+
+  const connectAudioAnalyser = useCallback(() => {
+    const audio = audioRef.current
+    if (!audio || sourceRef.current) return
+    sourceRef.current = audioContextRef.current.createMediaElementSource(audio)
+    sourceRef.current.connect(analyserRef.current)
+    analyserRef.current.connect(audioContextRef.current.destination)
   }, [])
 
   const playPercussion = useCallback((lane) => {
@@ -115,7 +136,7 @@ function App() {
 
   const hitLane = useCallback((lane) => {
     if (screen !== 'game') return
-    const elapsed = audioRef.current
+    const elapsed = analyzingRef.current && audioRef.current
       ? audioRef.current.currentTime
       : (performance.now() - startTimeRef.current) / 1000
     const hitLineTime = elapsed
@@ -153,7 +174,7 @@ function App() {
       if (event.repeat) return
       const lane = LANES.findIndex((item) => item.key === event.key.toLowerCase())
       if (lane >= 0) {
-        event.preventEvent?.()
+        event.preventDefault()
         hitLane(lane)
         laneRef.current?.children[lane]?.classList.add('lane-active')
         window.setTimeout(() => laneRef.current?.children[lane]?.classList.remove('lane-active'), 110)
@@ -202,12 +223,46 @@ function App() {
       if (analyserRef.current) {
         const values = new Uint8Array(analyserRef.current.frequencyBinCount)
         analyserRef.current.getByteFrequencyData(values)
-        const bass = values.slice(0, 8).reduce((sum, value) => sum + value, 0) / 8
+        const bass = values.slice(2, 14).reduce((sum, value) => sum + value, 0) / 12
         if (ringRef.current) {
           ringRef.current.style.setProperty('--bass', `${1 + bass / 650}`)
           ringRef.current.style.setProperty('--glow', `${Math.round(bass / 2)}px`)
         }
+
+        if (analyzingRef.current && audioRef.current && !audioRef.current.paused) {
+          const currentTime = audioRef.current.currentTime
+          const threshold = Math.max(7, bassAverageRef.current * 1.2)
+          const onset = bass > threshold && bass > previousBassRef.current * 1.06
+          if (onset && currentTime - lastDetectedBeatRef.current > 0.18) {
+            const detected = {
+              id: `audio-${currentTime.toFixed(3)}`,
+              lane: generatedLaneRef.current % LANES.length,
+              time: currentTime + NOTE_TRAVEL_TIME,
+              hit: false,
+            }
+            generatedLaneRef.current += 1
+            lastDetectedBeatRef.current = currentTime
+            notesRef.current = [...notesRef.current, detected]
+            setNotes(notesRef.current)
+            setAnalysisStatus('Şarkı çalıyor · ritim algılandı')
+          }
+          bassAverageRef.current = bassAverageRef.current * 0.94 + bass * 0.06
+          previousBassRef.current = bass
+        }
       }
+
+      const currentTime = analyzingRef.current && audioRef.current
+        ? audioRef.current.currentTime
+        : (performance.now() - startTimeRef.current) / 1000
+      setGameTime(currentTime)
+
+      const currentNotes = notesRef.current
+      const remainingNotes = currentNotes.filter((note) => note.time + 0.32 >= currentTime)
+      if (remainingNotes.length !== currentNotes.length) {
+        notesRef.current = remainingNotes
+        setNotes(remainingNotes)
+      }
+
       animationRef.current = requestAnimationFrame(draw)
     }
     draw()
@@ -220,13 +275,15 @@ function App() {
 
   const startBuiltIn = (selectedMode) => {
     ensureAudio()
+    analyzingRef.current = false
+    if (beatIntervalRef.current) window.clearInterval(beatIntervalRef.current)
     setTrackName(MODES[selectedMode].name)
-    setLoadedFile(null)
     setScreen('game')
     setScore(0)
     setCombo(0)
     comboRef.current = 0
     setJudgement('HAZIR OL')
+    setGameTime(0)
 
     const generated = makeBuiltInNotes(selectedMode)
     setNotes(generated)
@@ -238,100 +295,74 @@ function App() {
       audioRef.current.removeAttribute('src')
     }
 
-    window.setTimeout(() => {
-      const ctx = audioContextRef.current
-      if (!ctx) return
-      const beatMs = (60 / MODES[selectedMode].bpm) * 1000
-      const interval = window.setInterval(() => {
-        if (screen === 'menu') return
-        const pulse = ctx.createOscillator()
-        const gain = ctx.createGain()
-        pulse.frequency.setValueAtTime(72, ctx.currentTime)
-        pulse.frequency.exponentialRampToValueAtTime(38, ctx.currentTime + 0.12)
-        gain.gain.setValueAtTime(0.22, ctx.currentTime)
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14)
-        pulse.connect(gain).connect(ctx.destination)
-        pulse.start()
-        pulse.stop(ctx.currentTime + 0.15)
-      }, beatMs)
-      window.setTimeout(() => window.clearInterval(interval), beatMs * 72)
-    }, 150)
-  }
-
-  const analyzeAudio = async (file) => {
-    ensureAudio()
-    setAnalysisStatus('Ses frekansları analiz ediliyor...')
-    const buffer = await file.arrayBuffer()
     const ctx = audioContextRef.current
-    const decoded = await ctx.decodeAudioData(buffer.slice(0))
-    const channel = decoded.getChannelData(0)
-    const step = Math.max(1, Math.floor(decoded.sampleRate / 40))
-    const bins = []
-    let peak = 0
-
-    for (let i = 0; i < channel.length; i += step) {
-      let energy = 0
-      const end = Math.min(channel.length, i + step)
-      for (let j = i; j < end; j += 8) energy += Math.abs(channel[j])
-      energy /= Math.max(1, (end - i) / 8)
-      bins.push({ time: i / decoded.sampleRate, energy })
-      if (energy > peak) peak = energy
-    }
-
-    const threshold = peak * 0.42
-    const generated = []
-    let lastTime = -1
-    bins.forEach((bin, index) => {
-      if (bin.energy > threshold && bin.time - lastTime > 0.22) {
-        generated.push({
-          id: `audio-${index}`,
-          lane: index % 4,
-          time: 1.5 + bin.time,
-          hit: false,
-        })
-        lastTime = bin.time
-      }
-    })
-    const url = URL.createObjectURL(file)
-    setLoadedFile(url)
-    setTrackName(file.name.replace(/\.[^/.]+$/, ''))
-    setNotes(generated)
-    notesRef.current = generated
-    setAnalysisStatus(`${generated.length} ritim vuruşu algılandı`)
+    const beatMs = (60 / MODES[selectedMode].bpm) * 1000
+    beatIntervalRef.current = window.setInterval(() => {
+      const now = ctx.currentTime
+      const pulse = ctx.createOscillator()
+      const gain = ctx.createGain()
+      pulse.frequency.setValueAtTime(72, now)
+      pulse.frequency.exponentialRampToValueAtTime(38, now + 0.12)
+      gain.gain.setValueAtTime(0.22, now)
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14)
+      pulse.connect(gain).connect(ctx.destination)
+      pulse.start(now)
+      pulse.stop(now + 0.15)
+    }, beatMs)
   }
 
-  const handleFile = async (event) => {
+  const backToMenu = () => {
+    analyzingRef.current = false
+    audioRef.current?.pause()
+    if (beatIntervalRef.current) {
+      window.clearInterval(beatIntervalRef.current)
+      beatIntervalRef.current = null
+    }
+    setScreen('menu')
+  }
+
+  const handleFile = (event) => {
     const file = event.target.files?.[0]
     if (!file) return
-    try {
-      await analyzeAudio(file)
-      setScreen('game')
-      setScore(0)
-      setCombo(0)
-      comboRef.current = 0
-      setJudgement('ŞARKI BAŞLIYOR')
-      startTimeRef.current = performance.now()
-    } catch {
-      setAnalysisStatus('Dosya çözümlenemedi. MP3 veya WAV seç.')
-    }
-  }
+    ensureAudio()
+    if (beatIntervalRef.current) window.clearInterval(beatIntervalRef.current)
+    const url = URL.createObjectURL(file)
+    setTrackName(file.name.replace(/\.[^/.]+$/, ''))
+    setNotes([])
+    notesRef.current = []
+    setScore(0)
+    setCombo(0)
+    comboRef.current = 0
+    setJudgement('ŞARKI BAŞLIYOR')
+    setAnalysisStatus('Şarkı çalıyor · ritim bekleniyor')
+    analyzingRef.current = true
+    lastDetectedBeatRef.current = -1
+    previousBassRef.current = 0
+    bassAverageRef.current = 0
+    generatedLaneRef.current = 0
 
-  useEffect(() => {
-    if (screen === 'game' && loadedFile && audioRef.current) {
-      audioRef.current.src = loadedFile
-      const connect = () => {
-        ensureAudio()
-        if (!sourceRef.current) {
-          sourceRef.current = audioContextRef.current.createMediaElementSource(audioRef.current)
-          sourceRef.current.connect(analyserRef.current)
-          analyserRef.current.connect(audioContextRef.current.destination)
-        }
-        audioRef.current.play().catch(() => {})
-        startTimeRef.current = performance.now()
-      }
-      connect()
+    const audio = audioRef.current
+    if (!audio) {
+      setAnalysisStatus('Ses oynatıcı başlatılamadı.')
+      return
     }
-  }, [ensureAudio, loadedFile, screen])
+    try {
+      connectAudioAnalyser()
+      audio.src = url
+      audio.currentTime = 0
+      audio.play().then(() => {
+        startTimeRef.current = performance.now()
+        setScreen('game')
+      }).catch(() => {
+        analyzingRef.current = false
+        setAnalysisStatus('Şarkı oynatılamadı. MP3 veya WAV dosyası seç.')
+      })
+    } catch {
+      analyzingRef.current = false
+      setAnalysisStatus('Ses analizcisi başlatılamadı.')
+    }
+    event.target.value = ''
+  }
 
   const visibleNotes = notes.filter((note) => !note.hit)
 
@@ -339,7 +370,7 @@ function App() {
     <main className="game-shell">
       <canvas className="effect-canvas" />
       <header className="topbar">
-        <button className="brand" onClick={() => setScreen('menu')} type="button">
+        <button className="brand" onClick={backToMenu} type="button">
           <span className="brand-mark">RA</span>
           <span><small>PROD.</small> RADYO AKIN</span>
         </button>
@@ -372,7 +403,6 @@ function App() {
             ))}
           </div>
 
-          <input ref={fileInputRef} className="file-input" type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" onChange={handleFile} />
           <button className="file-button" type="button" onClick={() => fileInputRef.current?.click()}>
             <span>＋</span>
             <strong>Bilgisayardan MP3 / WAV Seç ve Oyna</strong>
@@ -396,17 +426,16 @@ function App() {
               {LANES.map((lane, laneIndex) => (
                 <div className="lane" key={lane.key}>
                   {visibleNotes.filter((note) => note.lane === laneIndex).map((note) => {
-                    const elapsed = audioRef.current
-                      ? audioRef.current.currentTime
-                      : (performance.now() - startTimeRef.current) / 1000
-                    const progress = (note.time - elapsed) / 3
-                    const y = 104 - progress * 104
-                    if (y < -8 || y > 104) return null
+                    const progress = (gameTime - note.time + NOTE_TRAVEL_TIME) / NOTE_TRAVEL_TIME
+                    if (progress < 0 || progress > 1) return null
                     return (
                       <span
                         className="note"
                         key={note.id}
-                        style={{ top: `${y}%`, '--lane': laneIndex }}
+                        style={{
+                          top: `calc(${progress * 100}% - ${progress * 70}px)`,
+                          '--lane': laneIndex,
+                        }}
                       >
                         <i />
                       </span>
@@ -423,13 +452,20 @@ function App() {
           </div>
 
           <div className="game-footer">
-            <button type="button" onClick={() => setScreen('menu')}>← ANA MENÜ</button>
+            <button type="button" onClick={backToMenu}>← ANA MENÜ</button>
             <span>{trackName}</span>
             <button type="button" onClick={() => fileInputRef.current?.click()}>ŞARKI DEĞİŞTİR</button>
           </div>
-          <audio ref={audioRef} />
         </section>
       )}
+      <input
+        ref={fileInputRef}
+        className="file-input"
+        type="file"
+        accept=".mp3,.wav,audio/mpeg,audio/wav"
+        onChange={handleFile}
+      />
+      <audio ref={audioRef} className="audio-engine" />
     </main>
   )
 }
