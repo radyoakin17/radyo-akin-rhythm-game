@@ -1,0 +1,29 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx electron-builder --win dir
+      - run: Compress-Archive -Path release/win-unpacked -DestinationPath release/RadyoAkin-Ritim-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RadyoAkin-Ritim-Windows-x64
+          path: release/RadyoAkin-Ritim-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 90
